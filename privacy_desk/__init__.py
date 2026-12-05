@@ -43,6 +43,24 @@ from .scenarios import (
     run_generic_week,
     run_correction_demo,
     run_preagreed,
+    run_toolroom_component_cycle,
+    run_toolroom_fullset_cycle,
+    run_toolroom_refusals,
+    run_toolroom_reroute_and_anomaly,
+    run_toolroom_new_item,
+    run_toolroom_continues_booking,
+)
+from .toolroom import (
+    Calibration,
+    Cabinet,
+    ClampItem,
+    Recipient,
+    ToolRoom,
+    ToolRoomError,
+    WorkOrder,
+    IssueRecord,
+    AllowanceBasis,
+    AnomalyReturn,
 )
 from .session import Session
 
@@ -71,6 +89,22 @@ __all__ = [
     "run_late_discovery",
     "run_correction_demo",
     "run_generic_week",
+    "run_toolroom_component_cycle",
+    "run_toolroom_fullset_cycle",
+    "run_toolroom_refusals",
+    "run_toolroom_reroute_and_anomaly",
+    "run_toolroom_new_item",
+    "run_toolroom_continues_booking",
+    "Calibration",
+    "Cabinet",
+    "ClampItem",
+    "Recipient",
+    "ToolRoom",
+    "ToolRoomError",
+    "WorkOrder",
+    "IssueRecord",
+    "AllowanceBasis",
+    "AnomalyReturn",
 ]
 
 __version__ = "1.0.0"

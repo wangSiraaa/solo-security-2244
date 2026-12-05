@@ -10,6 +10,12 @@ from privacy_desk.scenarios import (
     run_generic_week,
     run_late_discovery,
     run_preagreed,
+    run_toolroom_component_cycle,
+    run_toolroom_continues_booking,
+    run_toolroom_fullset_cycle,
+    run_toolroom_new_item,
+    run_toolroom_refusals,
+    run_toolroom_reroute_and_anomaly,
 )
 from privacy_desk.model import WeekConfig
 
@@ -163,3 +169,56 @@ def test_generic_week_at_eight_households_ok():
     answers = {h: (i % 2) for i, h in enumerate(cfg.households)}
     r = run_generic_week(cfg, answers, [("x", "all")])
     assert r.data["week"] == "G8"
+
+
+# ---------------------------------------------------------------------------
+# Tool-room replays
+# ---------------------------------------------------------------------------
+def test_toolroom_component_cycle():
+    r = run_toolroom_component_cycle()
+    assert r.data["issuance"]["item_id"] == "P1"
+    assert r.data["cabinet_split"] is True
+    assert r.data["final_item_state"] == "in_store"
+    assert r.data["intact_after"] is True
+    assert r.data["boundary"]["cert_id"] == "CAL-SET-1"
+    assert r.data["trace"] == "reverified"
+
+
+def test_toolroom_fullset_cycle():
+    r = run_toolroom_fullset_cycle()
+    assert sorted(r.data["deployed"]) == ["D1", "P1"]
+    assert r.data["next_mid"]["can_issue_next"] is False
+    assert r.data["next_after"]["can_reclose_set"] is True
+    assert r.data["all_in_store"] is True
+
+
+def test_toolroom_refusals():
+    r = run_toolroom_refusals()
+    assert "not an exact" in r.data["cases"]["non_exact_receipt"]
+    assert "not approved" in r.data["cases"]["unapproved_task"]
+    assert "expired" in r.data["cases"]["expired_window"]
+    assert r.data["swap_blocked"] is True
+
+
+def test_toolroom_reroute_and_anomaly():
+    r = run_toolroom_reroute_and_anomaly()
+    assert r.data["slip_before"]["window_start"] != r.data["slip_after"]["window_start"]
+    assert r.data["slip_after"]["site"] == "入户-乙"
+    assert r.data["suspected_unreturned"] == ["P1"]
+    assert set(r.data["implicated"]) == {"P1", "D1"}
+    assert r.data["recalibration_required"] is True
+
+
+def test_toolroom_new_item():
+    r = run_toolroom_new_item()
+    assert r.data["selected"] == "P_NEW"
+    assert r.data["skipped_appearance"] is True
+    assert r.data["final_state"] == "in_store"
+
+
+def test_toolroom_continues_booking():
+    r = run_toolroom_continues_booking()
+    assert r.data["alternatives"] == ["入户时段-下午"]
+    assert r.data["reopened_status"] == "refused"
+    assert r.data["final_status"] == "booked"
+    assert r.data["final_slot"] == "入户时段-下午"

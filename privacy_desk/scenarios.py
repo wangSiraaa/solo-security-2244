@@ -24,6 +24,15 @@ from .ledger import Ledger
 from .model import Constraint, PrivacyError, WeekConfig
 from .privacy import forced_answers
 from .publisher import PublishOutcome, Publisher
+from .toolroom import (
+    Calibration,
+    Cabinet,
+    ClampItem,
+    Recipient,
+    ToolRoom,
+    ToolRoomError,
+    WorkOrder,
+)
 
 # -- canonical household names -------------------------------------------
 JIA, YI, BING = "甲", "乙", "丙"
@@ -594,5 +603,331 @@ def run_generic_week(
         "bookings": booking_rows,
         "who_booked": [b["requester"] for b in booking_rows if b["status"] == "booked"],
         "safe": all(o.safe_after for o in outcomes),
+    }
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Tool room / dispatch issuance
+# ---------------------------------------------------------------------------
+def _toolroom_fixture(ledger: Ledger, desk: BookingDesk, *, policy: str) -> ToolRoom:
+    """A cabinet holding one matched pressure/depth set.
+
+    ``CAB-A`` carries a complete-set calibration.  ``P1`` (pressure) has no
+    single-item certificate; ``D1`` (depth) does.  Taking P1 while the set is
+    intact is therefore fine under either policy, but afterwards only D1 can
+    still be drawn on its own -- exactly the "拆开另做适用于单件" distinction.
+    """
+    room = ToolRoom(desk, ledger, policy=policy, now="2026-12-05")
+    room.add_cabinet(
+        Cabinet(
+            "CAB-A",
+            set_calibration=Calibration(
+                "CAL-SET-1", "set", ("pressure", "depth"),
+                lo=0, hi=50, valid_from="2026-01-01", valid_to="2026-12-31",
+            ),
+            intact=True,
+        )
+    )
+    room.add_item(ClampItem("P1", "pressure", 0, 10, "CAB-A", paired_with="D1"))
+    room.add_item(
+        ClampItem(
+            "D1", "depth", 0, 50, "CAB-A", paired_with="P1",
+            item_calibration=Calibration(
+                "CAL-D1", "item", ("depth",),
+                lo=0, hi=50, valid_from="2026-01-01", valid_to="2026-12-31",
+            ),
+        )
+    )
+    room.add_recipient(Recipient("检定员甲", ("pressure", "depth")))
+    return room
+
+
+def _allowance_order(room: ToolRoom, *, order_id: str, booking_id: str,
+                     receipt_id: str, measure: str, lo: float, hi: float,
+                     site: str = "入户-甲", approved: bool = True) -> WorkOrder:
+    order = WorkOrder(
+        order_id, measure, lo, hi, site,
+        window_start="2026-12-05", window_end="2026-12-06",
+        booking_id=booking_id, receipt_id=receipt_id,
+        task_approved=approved, recipient="检定员甲",
+    )
+    room.add_order(order)
+    return order
+
+
+def _week_with_booked_appointment():
+    """A live week with a real booked appointment and its exact receipt."""
+    config, answers = sample_week1()
+    ledger = Ledger()
+    pub = Publisher(ledger, config, answers)
+    desk = BookingDesk(ledger, config)
+    out = pub.publish(week="W1", group=NORTH, requester=TENANT, want_exact=True)
+    bk = desk.attempt(
+        receipt_id=out.receipt_id, requester=TENANT, slot="入户时段-上午",
+        week="W1", all_slots={"入户时段-上午"},
+    )
+    return config, ledger, pub, desk, out, bk
+
+
+def run_toolroom_component_cycle() -> ScenarioResult:
+    """Component policy: draw one calibrated item, trace it, re-close the set."""
+    config, ledger, pub, desk, out, bk = _week_with_booked_appointment()
+    room = _toolroom_fixture(ledger, desk, policy="component")
+    res = ScenarioResult(name="toolroom/component-cycle")
+    res.add("=== tool room: component policy, one-clamp cycle ===")
+    res.add(f"real appointment: {bk.booking_id} status={bk.status}")
+    res.add(f"exact receipt: {out.receipt_id} (bookable={out.got_exact})")
+
+    order = _allowance_order(room, order_id="WO-JIA", booking_id=bk.booking_id,
+                             receipt_id=out.receipt_id, measure="pressure", lo=0, hi=6)
+    basis = room.allowance_basis(order)
+    res.add(f"allowance basis ok? {basis.ok}  {basis.reasons}")
+    permit = room.grant_permit(order)
+    res.add(f"permit granted: {permit}")
+
+    iss = room.issue(order)
+    res.add(f"drawn: {iss.item_id} from {iss.cabinet}; boundary cert {iss.boundary['cert_id']}")
+    res.add(f"cabinet split open? {room.cabinet('CAB-A').split}")
+    res.add(f"next step: {room.next_step('CAB-A')}")
+
+    room.install(iss.issuance_id)
+    room.start_work(iss.issuance_id)
+    room.return_item(iss.issuance_id)
+    room.reverify(iss.issuance_id)
+    res.add(f"P1 after return+re-verify: {room.item('P1').state}")
+    res.add(f"cabinet re-closed? intact={room.cabinet('CAB-A').intact} "
+            f"split={room.cabinet('CAB-A').split}")
+    res.add(f"boundary recall after the fact: {room.recall_calibration_boundary(iss.issuance_id)['cert_id']}")
+
+    res.data = {
+        "permit": permit,
+        "issuance": iss.to_dict(),
+        "cabinet_split": True,
+        "final_item_state": room.item("P1").state,
+        "intact_after": room.cabinet("CAB-A").intact,
+        "boundary": room.recall_calibration_boundary(iss.issuance_id),
+        "trace": room.trace(order.order_id)["issuances"][0]["status"],
+    }
+    return res
+
+
+def run_toolroom_fullset_cycle() -> ScenarioResult:
+    """Full-set policy: promise the whole matched capability, close it on return."""
+    config, ledger, pub, desk, out, bk = _week_with_booked_appointment()
+    room = _toolroom_fixture(ledger, desk, policy="fullset")
+    res = ScenarioResult(name="toolroom/fullset-cycle")
+    res.add("=== tool room: full-set policy, complete capability up front ===")
+
+    order = _allowance_order(room, order_id="WO-P", booking_id=bk.booking_id,
+                             receipt_id=out.receipt_id, measure="pressure", lo=0, hi=6)
+    room.grant_permit(order)
+    iss = room.issue(order)
+    deployed = [r.item_id for r in room._issuances.values()]
+    res.add(f"whole set deployed: {deployed}  (set draw {iss.set_draw_id})")
+    next_mid = room.next_step("CAB-A")
+    res.add(f"next step mid-work: {next_mid}")
+
+    room.install(iss.issuance_id)
+    room.start_work(iss.issuance_id)
+    room.return_item(iss.issuance_id)
+    room.reverify(iss.issuance_id)
+    next_after = room.next_step("CAB-A")
+    res.add(f"after cycle: next step {next_after}")
+
+    res.data = {
+        "deployed": deployed,
+        "next_mid": next_mid,
+        "next_after": next_after,
+        "all_in_store": all(m.state == "in_store" for m in room.items_in("CAB-A")),
+    }
+    return res
+
+
+def run_toolroom_refusals() -> ScenarioResult:
+    """The things the desk must refuse: expired window, uncalibrated swap,
+    missing permit, unapproved task, non-exact receipt."""
+    config, ledger, pub, desk, out, bk = _week_with_booked_appointment()
+    # a *range* receipt cannot ground an allowance
+    range_out = pub.publish(week="W1", group=FLOOR, requester=PROPERTY, want_exact=True)
+    room = _toolroom_fixture(ledger, desk, policy="component")
+    res = ScenarioResult(name="toolroom/refusals")
+
+    cases: Dict[str, str] = {}
+
+    # (1) non-exact receipt
+    r_order = _allowance_order(
+        room, order_id="WO-R", booking_id=bk.booking_id,
+        receipt_id=range_out.receipt_id, measure="pressure", lo=0, hi=6,
+    )
+    cases["non_exact_receipt"] = "; ".join(room.allowance_basis(r_order).reasons)
+    res.add(f"non-exact receipt basis: {cases['non_exact_receipt']}")
+
+    # (2) unapproved task
+    a_order = _allowance_order(
+        room, order_id="WO-A", booking_id=bk.booking_id,
+        receipt_id=out.receipt_id, measure="pressure", lo=0, hi=6, approved=False,
+    )
+    cases["unapproved_task"] = "; ".join(room.allowance_basis(a_order).reasons)
+    res.add(f"unapproved task basis: {cases['unapproved_task']}")
+
+    # (3) expired window: grant while valid, then advance the clock
+    ok_order = _allowance_order(room, order_id="WO-X", booking_id=bk.booking_id,
+                                receipt_id=out.receipt_id, measure="pressure", lo=0, hi=6)
+    room.grant_permit(ok_order)
+    room.set_now("2026-12-10")
+    try:
+        room.issue(ok_order)
+        expired = "UNEXPECTED: drew from an expired window"
+    except ToolRoomError as exc:
+        expired = str(exc)
+    cases["expired_window"] = expired
+    res.add(f"expired window: {expired}")
+    room.set_now("2026-12-05")
+
+    # (4) uncalibrated swap at install: draw P1, then swap an uncalibrated item
+    room2 = _toolroom_fixture(ledger, desk, policy="component")
+    swap_order = _allowance_order(room2, order_id="WO-S", booking_id=bk.booking_id,
+                                  receipt_id=out.receipt_id, measure="pressure", lo=0, hi=6)
+    room2.grant_permit(swap_order)
+    iss = room2.issue(swap_order)
+    room2.add_item(ClampItem("P_NEW", "pressure", 0, 10, "CAB-B", appearance_ok=True))
+    try:
+        room2.install(iss.issuance_id, item_id="P_NEW")
+        swap = "UNEXPECTED: installed an uncalibrated item"
+    except ToolRoomError as exc:
+        swap = str(exc)
+    cases["uncalibrated_swap"] = swap
+    res.add(f"uncalibrated swap at install: {swap}")
+
+    res.data = {"cases": cases,
+                "swap_blocked": "not calibrated" in swap}
+    return res
+
+
+def run_toolroom_reroute_and_anomaly() -> ScenarioResult:
+    """Dispatch moved to another site changes the old slip's window; an
+    anomaly return slips from one range to a set of items, gated by the on-site
+    re-check before the calibrator confirms."""
+    config, ledger, pub, desk, out, bk = _week_with_booked_appointment()
+    room = _toolroom_fixture(ledger, desk, policy="component")
+    res = ScenarioResult(name="toolroom/reroute-and-anomaly")
+
+    order = _allowance_order(room, order_id="WO-M", booking_id=bk.booking_id,
+                             receipt_id=out.receipt_id, measure="pressure", lo=0, hi=6)
+    room.grant_permit(order)
+    before = dict(order.slip())
+    room.reroute(order, new_site="入户-乙",
+                 window_start="2026-12-04", window_end="2026-12-09")
+    after = dict(order.slip())
+    res.add(f"slip before: {before}")
+    res.add(f"slip after reroute: {after}")
+    iss = room.issue(order)
+    res.add(f"draw at new site: {iss.item_id} location={room.item(iss.item_id).location}")
+
+    slip = room.receive_set_anomaly("CAB-A", measure="pressure", lo=0, hi=10)
+    res.add(f"anomaly {slip.slip_id}: suspected_unreturned={slip.suspected_unreturned}")
+    room.onsite_recheck(slip.slip_id, implied_items=["P1"])
+    res.add(f"after on-site re-check: implicated={slip.implicated}")
+    room.escalate_anomaly(slip.slip_id, ["D1"])
+    res.add(f"after escalation to a set: implicated={slip.implicated}")
+    room.calibrator_confirm(slip.slip_id, left_pair_env=["P1"])
+    res.add(f"calibrator confirmed; recalibration required={room.cabinet('CAB-A').recalibration_required}")
+    res.add(f"next step: {room.next_step('CAB-A')}")
+
+    res.data = {
+        "slip_before": before,
+        "slip_after": after,
+        "suspected_unreturned": list(slip.suspected_unreturned),
+        "implicated": list(slip.implicated),
+        "left_pair_env": list(slip.left_pair_env),
+        "recalibration_required": room.cabinet("CAB-A").recalibration_required,
+    }
+    return res
+
+
+def run_toolroom_new_item() -> ScenarioResult:
+    """A brand-new suitable clamp goes through the same draw/return flow,
+    selected by range and appearance -- not by a pre-written cabinet id."""
+    config, ledger, pub, desk, out, bk = _week_with_booked_appointment()
+    room = _toolroom_fixture(ledger, desk, policy="component")
+    res = ScenarioResult(name="toolroom/new-item")
+
+    # A brand-new item in a *different* cabinet, no existing cabinet number.
+    room.add_item(
+        ClampItem(
+            "P_NEW", "pressure", 0, 12, "CAB-B", appearance_ok=True,
+            item_calibration=Calibration(
+                "CAL-PNEW", "item", ("pressure",),
+                lo=0, hi=15, valid_from="2026-06-01", valid_to="2027-06-01",
+            ),
+        )
+    )
+    # an appearance-flawed item that otherwise fits must be skipped
+    room.add_item(
+        ClampItem(
+            "P_DIRTY", "pressure", 0, 12, "CAB-C", appearance_ok=False,
+            item_calibration=Calibration(
+                "CAL-DIRTY", "item", ("pressure",),
+                lo=0, hi=15, valid_from="2026-06-01", valid_to="2027-06-01",
+            ),
+        )
+    )
+
+    # an order whose range is covered only by the new item's range (7..11)
+    order = _allowance_order(room, order_id="WO-NEW", booking_id=bk.booking_id,
+                             receipt_id=out.receipt_id, measure="pressure", lo=7, hi=11,
+                             site="站-新")
+    room.grant_permit(order)
+    iss = room.issue(order)
+    res.add(f"selected: {iss.item_id} from {iss.cabinet} (no fixed cabinet id)")
+    res.add(f"appearance-flawed P_DIRTY skipped: {iss.item_id != 'P_DIRTY'}")
+
+    room.install(iss.issuance_id)
+    room.start_work(iss.issuance_id)
+    room.return_item(iss.issuance_id)
+    room.reverify(iss.issuance_id)
+    res.add(f"new item after full cycle: {room.item(iss.item_id).state}")
+
+    res.data = {
+        "selected": iss.item_id,
+        "skipped_appearance": iss.item_id != "P_DIRTY",
+        "final_state": room.item(iss.item_id).state,
+        "boundary": room.recall_calibration_boundary(iss.issuance_id),
+    }
+    return res
+
+
+def run_toolroom_continues_booking() -> ScenarioResult:
+    """The old reservation id keeps working after a JSON hand-off: re-open and
+    re-contract into a slot that was offered when it was first quoted."""
+    config, answers = sample_week1()
+    ledger = Ledger()
+    pub = Publisher(ledger, config, answers)
+    desk = BookingDesk(ledger, config)
+    out = pub.publish(week="W1", group=NORTH, requester=TENANT, want_exact=True)
+    desk.mark_occupied("入户时段-上午", "prior-work")
+    bk = desk.attempt(receipt_id=out.receipt_id, requester=TENANT,
+                      slot="入户时段-上午", week="W1",
+                      all_slots={"入户时段-上午", "入户时段-下午"})
+    # hand the session off as JSON, then re-open it
+    from .session import Session
+    sess = Session(config=config, answers=answers, ledger=ledger)
+    # re-attach the booking we made directly on this desk
+    sess.desk = desk
+    restored = Session.from_json(sess.to_json())
+    old = restored.lookup_booking(bk.booking_id)
+    moved = restored.continue_booking(bk.booking_id, "入户时段-下午")
+
+    res = ScenarioResult(name="toolroom/continue-booking")
+    res.add(f"original booking {bk.booking_id}: {bk.status}, offered alternatives {bk.alternatives}")
+    res.add(f"after JSON hand-off, old id still open: {old.status}")
+    res.add(f"re-contracted: {moved.status} slot={moved.slot}")
+    res.data = {
+        "booking_id": bk.booking_id,
+        "alternatives": list(bk.alternatives),
+        "reopened_status": old.status,
+        "final_slot": moved.slot,
+        "final_status": moved.status,
     }
     return res

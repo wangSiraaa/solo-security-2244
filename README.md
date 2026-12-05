@@ -50,6 +50,93 @@ can only *append* — it can never make an earlier figure vanish
 
 ---
 
+## Tool-room / dispatch issuance
+
+The booking desk decides *when* a measurement may happen. The **tool room**
+(`ToolRoom` in `privacy_desk/toolroom.py`) decides *with what*: it custodies the
+physical clamps and only lets one out against an **allowance-to-draw basis**
+(`AllowanceBasis`) built from **all three** of:
+
+1. a *real* appointment — a `booked` booking that actually exists on the desk;
+2. an *approved task* — `WorkOrder.task_approved`;
+3. an *exact signed-out receipt* — a range can never ground a draw.
+
+A roster (`Recipient`) and the site/window slip round out the dispatch check.
+
+### Calibration, not a cabinet number
+
+An item is usable only when a calibration valid *for this measurement, range
+and date* is attached. A cabinet may hold one currently-valid **complete-set**
+calibration (`成套检定`), or be split open so each item carries its own
+**single-item** calibration (`单件检定`). Selection searches every in-store clamp
+by measurement range and appearance — never by a pre-written cabinet id — so a
+**brand-new** suitable item (`run_toolroom_new_item`) goes through the same
+draw / return flow.
+
+Every draw freezes the calibration boundary *as it stood at issue time*.
+`recall_calibration_boundary` returns that snapshot later, even after the
+calibration has lapsed, so you can tell from a completed issuance what boundary
+it was issued under.
+
+### Per-order trace
+
+`trace(order_id)` records `出柜 → 安装 → 安装后开工 → 归还 → 复验` for each
+issuance, including which cabinet it came from and the frozen boundary.
+
+### Two selectable service policies (both physically issue)
+
+`policy="fullset"` (“完整配合能力先作承诺”)
+: promise the whole matched capability up front. Only an intact matched set
+  under a valid complete-set calibration is issued; the set is re-closed only
+  after every item returns and re-verifies.
+
+`policy="component"` (“按分件的现时可验证状态接单”)
+: split the set apart and issue a single item on its **own** currently-valid
+  calibration. A second item may go as soon as its own single-item calibration
+  is valid (`next_step`); the set re-closes when everything is back and
+  re-verified.
+
+`next_step(cabinet)` reports, at any point, whether a second item may be issued
+and whether the set can be re-closed.
+
+### Safety guarantees the tool room enforces
+
+* A retained permit with an **uncalibrated replacement clamp swapped in** is
+  refused at `install` and therefore can never be marked as “work started”
+  (`test_install_refuses_uncalibrated_substitution`,
+  `run_toolroom_refusals`).
+* An **expired window** cannot draw a clamp (`test_expired_window_cannot_draw`).
+* If dispatch moves to another site, `reroute` changes the old slip's time
+  range (and site) while the permit is retained.
+* A complete-set **anomaly return slip** (`receive_set_anomaly`) starts by
+  naming only one range and flags any clamp still out as suspected-unreturned.
+  The **on-site re-check arrives first** (`onsite_recheck`); only then may the
+  calibrator confirm (`calibrator_confirm`). One range's new situation can later
+  be judged to cover a whole set of items (`escalate_anomaly`).
+
+---
+
+## Continuing an earlier commitment
+
+A refused (or already booked) commitment keeps the **alternatives that were
+offered** when it was first quoted (`Booking.alternatives`). After the session
+is serialised and re-opened, the worker can come back with the **old booking
+id** and re-contract into one of those offered slots:
+
+```python
+restored = Session.from_json(text)
+old = restored.lookup_booking(booking_id)      # old id still open
+moved = restored.continue_booking(booking_id, "入户时段-下午")
+```
+
+`BookingDesk.current_receipt_for_week(receipt_id, week)` verifies that the
+receipt is genuinely held for the *current* week and its exact basis is still
+free of a same-week leak — a carried-over or compromised receipt is refused.
+A refused attempt never held its requested slot, so rescheduling it will not
+release a slot another holder occupies.
+
+---
+
 ## Two service policies
 
 The brief allows the desk to behave in two ways; both are implemented and
@@ -163,6 +250,11 @@ python3 -m privacy_desk.cli report --session sess.json
 # record a late-discovered breach faithfully
 python3 -m privacy_desk.cli audit --session sess.json
 
+# inspect tool-room stock / allowance basis / an order's trace
+python3 -m privacy_desk.cli toolroom --session sess.json --policy component
+python3 -m privacy_desk.cli toolroom --session sess.json --order WO-JIA
+python3 -m privacy_desk.cli toolroom --session sess.json --trace WO-JIA
+
 # replay every worked scenario from the brief
 python3 -m privacy_desk.cli demo
 ```
@@ -195,6 +287,7 @@ privacy_desk/
   ledger.py      append-only public receipts + audit notes
   publisher.py   publishing desk (arrival + pre-agreed policies)
   booking.py     repair booking desk (exact receipts only, reschedule)
+  toolroom.py    tool-room / dispatch issuance (calibration, trace, anomaly)
   session.py     persistent reviewer/worker hand-off (JSON)
   scenarios.py   every worked replay from the brief
   cli.py         command-line peer

@@ -36,6 +36,15 @@ class BookingDesk:
     def occupied_slots(self) -> Set[str]:
         return set(self._occupied)
 
+    def known_slots(self) -> Set[str]:
+        """Every slot the desk has ever heard of (free or taken)."""
+        return set(self._all_slots)
+
+    def add_known_slots(self, slots: Set[str]) -> None:
+        """Register slots without booking them (used when a session is reloaded,
+        so a later reschedule can still draw on the same slot roster)."""
+        self._all_slots |= set(slots)
+
     def is_slot_free(self, slot: str) -> bool:
         return slot not in self._occupied
 
@@ -56,6 +65,45 @@ class BookingDesk:
 
     def slots_available(self) -> List[str]:
         return sorted(s for s in self._all_slots if self.is_slot_free(s))
+
+    def _offered_alternatives(self, slot: str) -> Tuple[str, ...]:
+        """Free slots that were on offer besides ``slot`` itself.
+
+        Screened against the slots currently known to the desk (both tracked
+        free slots and ones already taken).  A slot the desk has never heard
+        of, but which is still free, is not offered.
+        """
+        return tuple(
+            s for s in self.slots_available()
+            if s != slot and s in self._all_slots
+        )
+
+    def current_receipt_for_week(self, receipt_id: str, week: str) -> Receipt:
+        """The receipt actually held for ``week``, verified against the live
+        week's public receipts and still free of a leftover same-week leak.
+
+        This is the "核验现行场次" step: a receipt carried over from an earlier
+        week, or one whose exact basis has since been compromised, is *not*
+        accepted as a current basis for booking.
+        """
+        receipt = self.look_up(receipt_id)
+        if receipt.week != week:
+            raise BookingError(
+                f"receipt {receipt_id!r} belongs to week {receipt.week!r}, not "
+                f"{week!r}; re-issue a receipt for the current week"
+            )
+        on_book = {r.receipt_id for r in self.ledger.for_week(week)}
+        if receipt_id not in on_book:
+            raise BookingError(
+                f"receipt {receipt_id!r} is not among the public receipts of "
+                f"week {week!r}"
+            )
+        if forced_answers(self.config, self.ledger.constraints_for_week(week)):
+            raise BookingError(
+                f"receipt {receipt_id!r} cannot ground a booking: the current "
+                "week's public info already derives a protected answer"
+            )
+        return receipt
 
     # -- booking ----------------------------------------------------------
     def book(
@@ -79,6 +127,7 @@ class BookingDesk:
         # If an already-public exact number has since exposed a household, the
         # booking basis itself is compromised; we still record the attempt.
         derived = forced_answers(self.config, self.ledger.constraints_for_week(week))
+        alternatives = self._offered_alternatives(slot)
 
         if not self.is_slot_free(slot):
             bk = Booking(
@@ -90,6 +139,7 @@ class BookingDesk:
                 status="refused",
                 reason=f"slot {slot!r} already occupied by {self._occupied[slot]}",
                 created_at=receipt.issued_at,
+                alternatives=alternatives,
             )
             self._bookings.append(bk)
             return bk
@@ -114,6 +164,7 @@ class BookingDesk:
             status=status,
             reason=reason,
             created_at=receipt.issued_at,
+            alternatives=alternatives,
         )
         self._bookings.append(bk)
         return bk
@@ -154,15 +205,30 @@ class BookingDesk:
         )
 
     def reschedule(self, booking_id: str, new_slot: str) -> Booking:
-        """Move an existing booking to a free slot (used when a slot is taken)."""
+        """Move an existing booking to a free slot.
+
+        Works on the *old* booking id even after the session has been serialised
+        and re-opened: the booking (and the alternatives offered when it was
+        first quoted) are restored from the JSON hand-off.  A refused booking
+        never held its requested slot, so moving it must not release a slot
+        another holder occupies.
+        """
         prior = next((b for b in self._bookings if b.booking_id == booking_id), None)
         if prior is None:
             raise BookingError(f"unknown booking {booking_id!r}")
         if not self.is_slot_free(new_slot):
             raise BookingError(f"slot {new_slot!r} already occupied")
-        if prior.slot and prior.slot in self._occupied:
+        # A slot that was quoted as an alternative when the booking was made is
+        # a legitimate target even if this reconstructed desk lost track of the
+        # wider slot roster across the hand-off.
+        if prior.alternatives and new_slot in prior.alternatives:
+            self._all_slots.add(new_slot)
+        # Only release the old slot when this booking actually held it; a
+        # refused attempt never took a slot, so its occupancy belongs to others.
+        holder_label = f"{prior.requester}:{prior.group}"
+        if prior.slot and self._occupied.get(prior.slot) == holder_label:
             del self._occupied[prior.slot]
-        self._occupied[new_slot] = f"{prior.requester}:{prior.group}"
+        self._occupied[new_slot] = holder_label
         moved = Booking(
             booking_id=prior.booking_id,
             requester=prior.requester,
@@ -172,6 +238,7 @@ class BookingDesk:
             status="booked",
             reason=f"rescheduled from {prior.slot!r} to {new_slot!r}",
             created_at=prior.created_at,
+            alternatives=prior.alternatives,
         )
         idx = self._bookings.index(prior)
         self._bookings[idx] = moved

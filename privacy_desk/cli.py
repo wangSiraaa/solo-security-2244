@@ -47,8 +47,15 @@ from .scenarios import (
     run_correction_demo,
     run_late_discovery,
     run_preagreed,
+    run_toolroom_component_cycle,
+    run_toolroom_continues_booking,
+    run_toolroom_fullset_cycle,
+    run_toolroom_new_item,
+    run_toolroom_refusals,
+    run_toolroom_reroute_and_anomaly,
 )
 from .session import Session
+from .toolroom import ToolRoomError
 
 
 def _load(path: str) -> Session:
@@ -167,7 +174,41 @@ def cmd_demo(args: argparse.Namespace) -> int:
     blocks.append(run_correction_demo().render())
     blocks.append(run_preagreed("北翼").render())
     blocks.append(run_preagreed("整层").render())
+    for fn in (
+        run_toolroom_component_cycle,
+        run_toolroom_fullset_cycle,
+        run_toolroom_refusals,
+        run_toolroom_reroute_and_anomaly,
+        run_toolroom_new_item,
+        run_toolroom_continues_booking,
+    ):
+        blocks.append(fn().render())
     print("\n\n".join(blocks))
+    return 0
+
+
+def cmd_toolroom(args: argparse.Namespace) -> int:
+    session = _load(args.session)
+    session.tool_policy = args.policy
+    session.toolroom.policy = args.policy
+    print(f"tool room policy: {args.policy}")
+    if args.order:
+        order = session.toolroom.order(args.order)
+        basis = session.toolroom.allowance_basis(order)
+        print(f"order {order.order_id}: basis ok? {basis.ok}")
+        for reason in basis.reasons:
+            print(f"  - {reason}")
+        return 0 if basis.ok else 1
+    if args.trace:
+        print(json.dumps(session.toolroom.trace(args.trace), ensure_ascii=False, indent=2))
+        return 0
+    # default: summarise stock and outstanding draws
+    for item in session.toolroom._items.values():
+        print(f"  {item.item_id}: {item.measure} [{item.range_lo},{item.range_hi}] "
+              f"cabinet={item.cabinet} state={item.state}")
+    for cab in session.toolroom._cabinets.values():
+        print(f"  cabinet {cab.cabinet_id}: intact={cab.intact} split={cab.split} "
+              f"recal_required={cab.recalibration_required}")
     return 0
 
 
@@ -219,6 +260,13 @@ def build_parser() -> argparse.ArgumentParser:
     dem = sub.add_parser("demo", help="run every worked scenario from the brief")
     dem.set_defaults(func=cmd_demo)
 
+    tr = sub.add_parser("toolroom", help="inspect tool-room stock and allowance basis")
+    tr.add_argument("--session", required=True)
+    tr.add_argument("--policy", choices=("component", "fullset"), default="component")
+    tr.add_argument("--order", help="show the allowance basis for this work order")
+    tr.add_argument("--trace", help="trace every issuance for this work order")
+    tr.set_defaults(func=cmd_toolroom)
+
     return p
 
 
@@ -227,7 +275,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (PrivacyError, BookingError) as exc:
+    except (PrivacyError, BookingError, ToolRoomError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

@@ -23,6 +23,7 @@ from .model import (
 )
 from .privacy import forced_answers, is_safe
 from .publisher import PublishOutcome, Publisher
+from .toolroom import ToolRoom
 
 
 @dataclass
@@ -32,6 +33,8 @@ class Session:
     ledger: Ledger
     policy: str = "arrival"
     reserved_groups: Tuple[str, ...] = ()
+    tool_policy: str = "component"
+    _toolroom_state: Optional[dict] = None
 
     # populated lazily -----------------------------------------------------
     def __post_init__(self) -> None:
@@ -48,6 +51,13 @@ class Session:
             reserved_groups=self.reserved_groups,
         )
         self.desk = BookingDesk(self.ledger, self.config)
+        self.toolroom = ToolRoom(
+            self.desk, self.ledger, policy=self.tool_policy
+        )
+        if self._toolroom_state:
+            self.toolroom = ToolRoom.from_dict(
+                self.desk, self.ledger, self._toolroom_state
+            )
 
     # -- construction helpers --------------------------------------------
     @classmethod
@@ -58,6 +68,7 @@ class Session:
         *,
         policy: str = "arrival",
         reserved_groups: Sequence[str] = (),
+        tool_policy: str = "component",
     ) -> "Session":
         return cls(
             config=config,
@@ -65,6 +76,7 @@ class Session:
             ledger=Ledger(),
             policy=policy,
             reserved_groups=tuple(reserved_groups),
+            tool_policy=tool_policy,
         )
 
     # -- reviewer actions -------------------------------------------------
@@ -110,6 +122,8 @@ class Session:
         all_slots: Optional[Sequence[str]] = None,
     ) -> Booking:
         week = week or self.config.week_id
+        if all_slots is not None:
+            self.desk.add_known_slots(set(all_slots))
         return self.desk.attempt(
             receipt_id=receipt_id,
             requester=requester,
@@ -120,6 +134,33 @@ class Session:
 
     def mark_slot_occupied(self, slot: str, holder: str = "prior-work") -> None:
         self.desk.mark_occupied(slot, holder)
+
+    # -- continuing an earlier commitment ---------------------------------
+    def lookup_booking(self, booking_id: str) -> Booking:
+        """Return a booking by its original id, even after a JSON hand-off.
+
+        This is how a worker "凭旧号继续改约": the old booking id identifies the
+        commitment that is still open, and its stored ``alternatives`` are the
+        slots that were offered at the time.
+        """
+        for b in self.desk.bookings():
+            if b.booking_id == booking_id:
+                return b
+        raise BookingError(f"unknown booking {booking_id!r}")
+
+    def continue_booking(self, booking_id: str, new_slot: str) -> Booking:
+        """Open an earlier (possibly refused) booking and re-contract it into a
+        slot that was offered when it was first quoted."""
+        prior = self.lookup_booking(booking_id)
+        if prior.alternatives and new_slot not in prior.alternatives:
+            # Still allow it if genuinely free, but make the caller aware it was
+            # not one of the originally offered alternatives.
+            if not self.desk.is_slot_free(new_slot):
+                raise BookingError(
+                    f"slot {new_slot!r} was not offered with {booking_id!r} and "
+                    "is now occupied"
+                )
+        return self.desk.reschedule(booking_id, new_slot)
 
     # -- reporting --------------------------------------------------------
     def week_receipts(self, week: Optional[str] = None) -> List[Receipt]:
@@ -177,6 +218,9 @@ class Session:
             "audit": self.ledger.audit_log(),
             "bookings": self.desk.to_list(),
             "occupied": sorted(self.desk.occupied_slots()),
+            "known_slots": sorted(self.desk.known_slots()),
+            "tool_policy": self.tool_policy,
+            "toolroom": self.toolroom.to_dict(),
         }
 
     def to_json(self, *, indent: int = 2) -> str:
@@ -216,6 +260,8 @@ class Session:
             ledger=ledger,
             policy=obj.get("policy", "arrival"),
             reserved_groups=tuple(obj.get("reserved_groups", [])),
+            tool_policy=obj.get("tool_policy", "component"),
+            _toolroom_state=obj.get("toolroom"),
         )
         for b in obj.get("bookings", []):
             sess.desk._bookings.append(
@@ -228,12 +274,17 @@ class Session:
                     status=b["status"],
                     reason=b["reason"],
                     created_at=b["created_at"],
+                    alternatives=tuple(b.get("alternatives", [])),
                 )
             )
             if b["status"] == "booked" and b["slot"]:
                 sess.desk.mark_occupied(b["slot"], f"{b['requester']}:{b['group']}")
         # restore the id counter so subsequent bookings don't reuse ids
         sess.desk._counter = len(sess.desk._bookings)
+        # restore the slot roster the desk had learned about before the hand-off,
+        # so a continued booking can still reschedule into an offered slot.
+        for slot in obj.get("known_slots", []):
+            sess.desk.add_known_slots({slot})
         for slot in obj.get("occupied", []):
             if sess.desk.is_slot_free(slot):
                 sess.desk.mark_occupied(slot, "prior-work")

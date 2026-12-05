@@ -78,3 +78,41 @@ def test_double_book_same_slot_second_refused():
     desk.book(receipt_id=exact.receipt_id, requester="A", slot="s", week="W")
     bk2 = desk.book(receipt_id=exact.receipt_id, requester="B", slot="s", week="W")
     assert bk2.status == "refused"
+
+
+# ---------------------------------------------------------------------------
+# Continuity: offered alternatives, old-id re-open, current-week verification.
+# ---------------------------------------------------------------------------
+def test_refused_booking_records_offered_alternatives():
+    cfg, led, desk, exact, rng = setup()
+    desk.mark_occupied("上午", "prior-work")
+    bk = desk.attempt(receipt_id=exact.receipt_id, requester="租户", slot="上午",
+                      week="W", all_slots={"上午", "下午"})
+    assert bk.status == "refused"
+    assert bk.alternatives == ("下午",)
+
+
+def test_reschedule_refused_booking_does_not_release_other_holder_slot():
+    cfg, led, desk, exact, rng = setup()
+    desk.mark_occupied("上午", "prior-work")
+    bk = desk.attempt(receipt_id=exact.receipt_id, requester="租户", slot="上午",
+                      week="W", all_slots={"上午", "下午"})
+    moved = desk.reschedule(bk.booking_id, "下午")
+    assert moved.booked
+    # the prior-work holder still owns "上午"
+    assert "上午" in desk.occupied_slots()
+
+
+def test_current_receipt_verification_rejects_foreign_week():
+    cfg, led, desk, exact, rng = setup()
+    with pytest.raises(BookingError):
+        desk.current_receipt_for_week(exact.receipt_id, "OTHER")
+
+
+def test_current_receipt_verification_rejects_leaked_basis():
+    cfg, led, desk, exact, rng = setup()
+    led.record(week="W", group="整层",
+               constraint=Constraint.exact(("甲", "乙", "丙"), 1), origin="mailed")
+    with pytest.raises(BookingError):
+        desk.current_receipt_for_week(exact.receipt_id, "W")
+

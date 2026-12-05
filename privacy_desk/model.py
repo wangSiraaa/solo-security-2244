@@ -181,7 +181,15 @@ class Receipt:
 
 @dataclass
 class Booking:
-    """A repair-slot booking made from an actually signed-out receipt."""
+    """A repair-slot booking made from an actually signed-out receipt.
+
+    ``alternatives`` records the *free slots that were offered alongside* the
+    requested one at the moment the booking was made.  Keeping them with the
+    booking (rather than recomputing them later) is what lets a booking be
+    continued after the session is serialised and re-opened: the worker can
+    come back with the old booking id and still reschedule into a slot that was
+    genuinely available when the commitment was first quoted.
+    """
 
     booking_id: str
     requester: str
@@ -191,6 +199,7 @@ class Booking:
     status: str  # "booked" | "refused" | "needs_reschedule"
     reason: str
     created_at: str
+    alternatives: Tuple[str, ...] = ()
 
     @property
     def booked(self) -> bool:
@@ -206,6 +215,7 @@ class Booking:
             "status": self.status,
             "reason": self.reason,
             "created_at": self.created_at,
+            "alternatives": list(self.alternatives),
         }
 
 
